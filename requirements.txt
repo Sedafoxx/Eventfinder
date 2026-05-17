@@ -1,0 +1,8 @@
+flask==3.1.0
+instagrapi>=2.1.2
+anthropic
+playwright
+requests
+beautifulsoup4
+apscheduler
+python-dotenv
