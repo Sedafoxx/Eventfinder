@@ -1,6 +1,9 @@
 .env
 ig_session.json
+ig_cookies.json
 events.db
+app_server.log
+.claude/
 __pycache__/
 *.pyc
 *.pyo

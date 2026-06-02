@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Eventfinder Vienna</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #0f0f0f; color: #e0e0e0; height: 100vh; display: flex; flex-direction: column; }
+  header { padding: 12px 20px; background: #1a1a1a; border-bottom: 1px solid #2a2a2a; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 1.1rem; font-weight: 700; color: #fff; white-space: nowrap; }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; flex: 1; }
+  .filters input, .filters select { background: #2a2a2a; border: 1px solid #3a3a3a; color: #e0e0e0; border-radius: 6px; padding: 6px 10px; font-size: 0.85rem; outline: none; }
+  .filters input:focus, .filters select:focus { border-color: #6c63ff; }
+  .filters input[type="range"] { padding: 0; width: 100px; accent-color: #6c63ff; }
+  label { font-size: 0.75rem; color: #888; white-space: nowrap; }
+  .filter-group { display: flex; flex-direction: column; gap: 2px; }
+  #score-val { font-size: 0.8rem; color: #aaa; }
+  .view-toggle { display: flex; gap: 6px; }
+  .view-toggle button { background: #2a2a2a; border: 1px solid #3a3a3a; color: #aaa; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.8rem; }
+  .view-toggle button.active { background: #6c63ff; border-color: #6c63ff; color: #fff; }
+  .main { display: flex; flex: 1; overflow: hidden; }
+  #list-view { flex: 1; overflow-y: auto; padding: 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; align-content: start; }
+  #map-view { flex: 1; display: none; }
+  #map { width: 100%; height: 100%; }
+  .card { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 8px; transition: border-color 0.15s; }
+  .card:hover { border-color: #6c63ff44; }
+  .card-img { width: 100%; height: 160px; object-fit: cover; border-radius: 6px; background: #2a2a2a; }
+  .card-title { font-size: 0.95rem; font-weight: 600; color: #fff; line-height: 1.3; }
+  .card-title a { color: inherit; text-decoration: none; }
+  .card-title a:hover { color: #6c63ff; }
+  .card-meta { font-size: 0.78rem; color: #888; display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge { background: #2a2a2a; border-radius: 4px; padding: 2px 7px; font-size: 0.72rem; }
+  .badge.source-instagram { background: #6c3483; color: #e8daef; }
+  .badge.source-ra { background: #1a5276; color: #d6eaf8; }
+  .badge.score-high { background: #1e8449; color: #d5f5e3; }
+  .badge.score-mid { background: #7d6608; color: #fef9e7; }
+  .badge.score-low { background: #333; color: #aaa; }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag { background: #252525; border-radius: 4px; padding: 2px 6px; font-size: 0.7rem; color: #aaa; }
+  .card-desc { font-size: 0.8rem; color: #999; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  #count { font-size: 0.8rem; color: #666; white-space: nowrap; }
+  .empty { color: #555; text-align: center; padding: 60px; grid-column: 1/-1; }
+  #scrape-btn { background: #2a2a2a; border: 1px solid #3a3a3a; color: #aaa; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.8rem; white-space: nowrap; }
+  #scrape-btn:hover { border-color: #6c63ff; color: #fff; }
+  #scrape-btn.running { border-color: #6c63ff; color: #6c63ff; cursor: default; }
+  #log-panel { background: #111; border-top: 1px solid #2a2a2a; font-family: monospace; font-size: 0.75rem; color: #888; padding: 8px 16px; max-height: 140px; overflow-y: auto; display: none; }
+  #log-panel.visible { display: block; }
+  #log-panel p { margin: 1px 0; }
+  #log-panel p.done { color: #4caf50; }
+  #log-panel p.err { color: #e57373; }
+  #accounts-view { flex: 1; display: none; flex-direction: column; overflow: hidden; }
+  #accounts-list { flex: 1; overflow-y: auto; padding: 16px; }
+  .account-row { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 8px; margin-bottom: 8px; }
+  .account-row:hover { border-color: #6c63ff44; }
+  .account-handle { font-size: 0.88rem; color: #fff; font-weight: 500; flex: 1; }
+  .account-handle a { color: inherit; text-decoration: none; }
+  .account-handle a:hover { color: #6c63ff; }
+  .account-time { font-size: 0.73rem; color: #666; white-space: nowrap; }
+  .badge.type-curated { background: #3d3478; color: #c5bfff; }
+  .badge.type-auto { background: #1a5276; color: #d6eaf8; }
+  .badge.type-user { background: #1e6b3a; color: #d5f5e3; }
+  #add-account-bar { padding: 12px 16px; border-top: 1px solid #2a2a2a; display: flex; flex-direction: column; gap: 6px; background: #111; }
+  #add-account-row { display: flex; gap: 8px; }
+  #new-handle { background: #2a2a2a; border: 1px solid #3a3a3a; color: #e0e0e0; border-radius: 6px; padding: 7px 12px; font-size: 0.85rem; outline: none; flex: 1; }
+  #new-handle:focus { border-color: #6c63ff; }
+  #add-account-btn { background: #6c63ff; border: none; color: #fff; border-radius: 6px; padding: 7px 16px; cursor: pointer; font-size: 0.85rem; }
+  #add-account-btn:hover { background: #7c73ff; }
+  #add-status { font-size: 0.75rem; color: #888; min-height: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Eventfinder Vienna</h1>
+  <div class="filters">
+    <div class="filter-group">
+      <label>Search</label>
+      <input type="text" id="q" placeholder="techno, club, party..." style="width:160px">
+    </div>
+    <div class="filter-group">
+      <label>Source</label>
+      <select id="source">
+        <option value="">All</option>
+      </select>
+    </div>
+    <div class="filter-group">
+      <label>From</label>
+      <input type="date" id="date_from">
+    </div>
+    <div class="filter-group">
+      <label>To</label>
+      <input type="date" id="date_to">
+    </div>
+    <div class="filter-group">
+      <label>Min score <span id="score-val">0.0</span></label>
+      <input type="range" id="min_score" min="0" max="1" step="0.05" value="0">
+    </div>
+  </div>
+  <span id="count">— events</span>
+  <button id="scrape-btn" onclick="scrapeNow()">⟳ Scrape now</button>
+  <div class="view-toggle">
+    <button id="btn-list" class="active" onclick="setView('list')">List</button>
+    <button id="btn-map" onclick="setView('map')">Map</button>
+    <button id="btn-accounts" onclick="setView('accounts')">Accounts</button>
+  </div>
+</header>
+<div id="log-panel"></div>
+<div class="main">
+  <div id="list-view"></div>
+  <div id="map-view"><div id="map"></div></div>
+  <div id="accounts-view">
+    <div id="accounts-list"></div>
+    <div id="add-account-bar">
+      <div id="add-account-row">
+        <input type="text" id="new-handle" placeholder="username (without @)">
+        <button id="add-account-btn" onclick="addAccount()">+ Add</button>
+      </div>
+      <div id="add-status"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let map, markers = [];
+let debounceTimer;
+const today = new Date().toISOString().slice(0, 10);
+document.getElementById('date_from').value = today;
+
+function scoreBadgeClass(s) {
+  if (s >= 0.7) return 'score-high';
+  if (s >= 0.4) return 'score-mid';
+  return 'score-low';
+}
+
+function fmtDate(dt) {
+  if (!dt) return '';
+  try {
+    const d = new Date(dt);
+    return d.toLocaleDateString('de-AT', { weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' });
+  } catch { return dt; }
+}
+
+function renderCards(events) {
+  const el = document.getElementById('list-view');
+  document.getElementById('count').textContent = `${events.length} events`;
+  if (!events.length) { el.innerHTML = '<div class="empty">No events found.</div>'; return; }
+  el.innerHTML = events.map(e => {
+    const tags = (e.tags || []).map(t => `<span class="tag">${t}</span>`).join('');
+    const img = e.image_url ? `<img class="card-img" src="${e.image_url}" loading="lazy" onerror="this.style.display='none'">` : '';
+    const link = e.url ? `<a href="${e.url}" target="_blank" rel="noopener">${e.title || 'Untitled'}</a>` : (e.title || 'Untitled');
+    return `<div class="card">
+      ${img}
+      <div class="card-title">${link}</div>
+      <div class="card-meta">
+        <span class="badge source-${e.source}">${e.source}</span>
+        <span class="badge ${scoreBadgeClass(e.relevance_score)}">${(e.relevance_score*100).toFixed(0)}%</span>
+        ${e.start_dt ? `<span>${fmtDate(e.start_dt)}</span>` : ''}
+        ${e.venue_name ? `<span>📍 ${e.venue_name}</span>` : ''}
+      </div>
+      ${tags ? `<div class="tags">${tags}</div>` : ''}
+      ${e.description ? `<div class="card-desc">${e.description}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function renderMap(events) {
+  if (!map) {
+    map = L.map('map').setView([48.2082, 16.3738], 13);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; OpenStreetMap contributors &copy; CARTO', maxZoom: 19
+    }).addTo(map);
+  }
+  markers.forEach(m => m.remove());
+  markers = [];
+  events.filter(e => e.lat && e.lng).forEach(e => {
+    const m = L.circleMarker([e.lat, e.lng], {
+      radius: 8, fillColor: '#6c63ff', color: '#fff', weight: 1, fillOpacity: 0.85
+    }).bindPopup(`<b>${e.title || 'Untitled'}</b><br>${fmtDate(e.start_dt)}<br>${e.venue_name || ''}`).addTo(map);
+    markers.push(m);
+  });
+}
+
+function params() {
+  return new URLSearchParams({
+    q: document.getElementById('q').value,
+    source: document.getElementById('source').value,
+    date_from: document.getElementById('date_from').value,
+    date_to: document.getElementById('date_to').value,
+    min_score: document.getElementById('min_score').value,
+  });
+}
+
+let currentView = 'list';
+function setView(v) {
+  currentView = v;
+  document.getElementById('list-view').style.display = v === 'list' ? 'grid' : 'none';
+  document.getElementById('map-view').style.display = v === 'map' ? 'block' : 'none';
+  document.getElementById('accounts-view').style.display = v === 'accounts' ? 'flex' : 'none';
+  document.getElementById('btn-list').classList.toggle('active', v === 'list');
+  document.getElementById('btn-map').classList.toggle('active', v === 'map');
+  document.getElementById('btn-accounts').classList.toggle('active', v === 'accounts');
+  if (v === 'map' && map) setTimeout(() => map.invalidateSize(), 50);
+  if (v === 'accounts') loadAccounts(); else load();
+}
+
+function fmtScrapeTime(dt) {
+  if (!dt) return 'never';
+  try {
+    const d = new Date(dt.includes('T') ? dt + 'Z' : dt.replace(' ', 'T') + 'Z');
+    const diffH = (Date.now() - d.getTime()) / 3600000;
+    if (diffH < 1) return `${Math.round(diffH * 60)}m ago`;
+    if (diffH < 48) return `${Math.round(diffH)}h ago`;
+    return d.toLocaleDateString('de-AT', {day: 'numeric', month: 'short'});
+  } catch { return dt; }
+}
+
+function renderAccounts(accounts) {
+  const el = document.getElementById('accounts-list');
+  if (!accounts.length) { el.innerHTML = '<div class="empty">No accounts.</div>'; return; }
+  el.innerHTML = accounts.map(a => `<div class="account-row">
+    <span class="account-handle"><a href="https://www.instagram.com/${a.handle}/" target="_blank" rel="noopener">@${a.handle}</a></span>
+    <span class="badge type-${a.type}">${a.type}</span>
+    <span class="account-time">${fmtScrapeTime(a.last_scraped_at)}</span>
+  </div>`).join('');
+}
+
+async function loadAccounts() {
+  const res = await fetch('/api/accounts');
+  renderAccounts(await res.json());
+}
+
+async function addAccount() {
+  const input = document.getElementById('new-handle');
+  const status = document.getElementById('add-status');
+  const handle = input.value.trim().replace(/^@/, '');
+  if (!handle) return;
+  const res = await fetch('/api/accounts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({handle}),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    status.style.color = '#4caf50';
+    status.textContent = `@${data.handle} added`;
+    input.value = '';
+    loadAccounts();
+  } else {
+    status.style.color = '#e57373';
+    status.textContent = data.error || 'error';
+  }
+  setTimeout(() => { status.textContent = ''; }, 3000);
+}
+
+async function load() {
+  const res = await fetch('/api/events?' + params());
+  const events = await res.json();
+  if (currentView === 'list') renderCards(events);
+  else renderMap(events);
+}
+
+function debounce() { clearTimeout(debounceTimer); debounceTimer = setTimeout(load, 300); }
+
+document.getElementById('q').addEventListener('input', debounce);
+document.getElementById('source').addEventListener('change', load);
+document.getElementById('date_from').addEventListener('change', load);
+document.getElementById('date_to').addEventListener('change', load);
+document.getElementById('min_score').addEventListener('input', e => {
+  document.getElementById('score-val').textContent = parseFloat(e.target.value).toFixed(2);
+  debounce();
+});
+
+function scrapeNow() {
+  const btn = document.getElementById('scrape-btn');
+  const log = document.getElementById('log-panel');
+  if (btn.classList.contains('running')) return;
+  btn.classList.add('running');
+  btn.textContent = '⟳ Scraping...';
+  log.innerHTML = '';
+  log.classList.add('visible');
+
+  const es = new EventSource('/api/scrape', {method: 'POST'});
+  // EventSource doesn't support POST — use fetch + ReadableStream
+  es.close();
+
+  fetch('/api/scrape', {method: 'POST'}).then(res => {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    function read() {
+      reader.read().then(({done, value}) => {
+        if (done) return;
+        buf += dec.decode(value, {stream: true});
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        lines.forEach(line => {
+          if (!line.startsWith('data: ')) return;
+          try {
+            const d = JSON.parse(line.slice(6));
+            if (d.done) {
+              const p = document.createElement('p');
+              p.className = 'done';
+              p.textContent = '✓ Done';
+              log.appendChild(p);
+              log.scrollTop = log.scrollHeight;
+              btn.classList.remove('running');
+              btn.textContent = '⟳ Scrape now';
+              load();
+            } else if (d.msg) {
+              const p = document.createElement('p');
+              p.textContent = d.msg;
+              log.appendChild(p);
+              log.scrollTop = log.scrollHeight;
+            }
+          } catch {}
+        });
+        read();
+      });
+    }
+    read();
+  }).catch(e => {
+    const p = document.createElement('p');
+    p.className = 'err';
+    p.textContent = 'Error: ' + e;
+    log.appendChild(p);
+    btn.classList.remove('running');
+    btn.textContent = '⟳ Scrape now';
+  });
+}
+
+// populate sources
+fetch('/api/sources').then(r => r.json()).then(sources => {
+  const sel = document.getElementById('source');
+  sources.forEach(s => { const o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o); });
+});
+
+load();
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('new-handle').addEventListener('keydown', e => {
+    if (e.key === 'Enter') addAccount();
+  });
+});
+</script>
+</body>
+</html>

@@ -1,101 +1,258 @@
-import os
+import re
 import json
-from dotenv import load_dotenv
-from scraper.instagram import login, get_client
+import time
+import random
+import hashlib
+from pathlib import Path
+import requests
+from db import get_account_state, set_account_state, add_discovered_account, get_discovered_accounts
 
-load_dotenv()
+COOKIES_FILE = Path(__file__).parent.parent / "ig_cookies.json"
 
-EVENT_KEYWORDS = [
-    # English
-    "event", "party", "concert", "gig", "festival", "show", "performance",
-    "tonight", "this week", "tomorrow", "doors open", "tickets", "free entry",
-    "live", "dj set", "dj ", "club night", "opening", "vernissage", "exhibition",
-    # German
-    "veranstaltung", "ausstellung", "eröffnung", "eintritt", "tickets",
-    "heute abend", "diese woche", "morgen", "einlass", "programm",
-    "konzert", "auftritt", "tanzfläche", "nachtclub",
+VIENNA_ACCOUNTS = [
+    # Clubs / electronic
+    "grelle_forelle",
+    "pratersauna",
+    "arenawien",
+    "celeste_wien",
+    "zuckerwatt",
+    "clubmeatmarket",
+    # Promoters / collectives
+    "paradiesgartenfestival",
+    "pauna_vie",
+    "derrradio",
+    "hyperaktivist",
+    "visionekstase",
+    "yn_collective",
+    # Culture / arts
+    "kunsthallewien",
+    "brunnenpassage",
+    "volkstheaterwien",
+    "mumok_vienna",
+    # TU Wien Fachschaften + HTU
+    "fet_tuwien",
+    "chemistry_tuw",
+    "fsgeod",
+    "fachschaft_architektur",
+    "f.s.c.h",
+    "fs.bauum",
+    "fsinf_at",
+    "fsmb_vt",
+    "fstm_tuwien",
+    "fstph",
+    "fswinf",
+    "htuwien",
+    # Social / dating / city guide
+    "date.my.mate.vie",
+    "befriendvienna",
+    "goodnight.at_wien",
+    "1000thingsinvienna",
+    # Other student orgs
+    "oehwu",
 ]
 
+CURATOR_ACCOUNTS = {"1000thingsinvienna", "goodnight.at_wien"}
 
-def looks_like_event(caption: str) -> bool:
+_MENTION_RE = re.compile(r"@([\w.]+)")
+
+_EVENT_KEYWORDS = [
+    "event", "party", "concert", "gig", "vernissage", "opening", "festival",
+    "tonight", "this week", "tomorrow", "doors open", "tickets", "lineup",
+    "stage", "floor", "supports", "dj set", "live",
+    "eintritt", "einlass", "veranstaltung", "veranstaltet", "ausstellung",
+    "spritzerstand", "punschstand", "glühweinstand", "weinstand", "bierstand",
+    "abend", "club",
+    "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+    "singles", "speed dating", "mixer", "wingman", "date night", "kennenlernen",
+    "neue leute", "freunde", "befriend",
+]
+
+_TIME_PATTERN = re.compile(
+    r"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*uhr\b|\bab\s+\d{1,2}\b|\b\d{1,2}h\b",
+    re.IGNORECASE,
+)
+
+_session = None
+
+
+class IGBlocked(Exception):
+    """Instagram refused the request in a way that won't differ per-account —
+    abort the whole run rather than grind through every account."""
+
+
+class IGAuthError(IGBlocked):
+    """Session rejected (401/403) — cookies expired/invalid."""
+
+
+class IGRateLimited(IGBlocked):
+    """Throttled (429) — back off and retry the run later."""
+
+
+def _get_session() -> requests.Session:
+    global _session
+    if _session:
+        return _session
+
+    _session = requests.Session()
+    _session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "X-IG-App-ID": "936619743392459",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+        "Accept": "*/*",
+        "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
+    })
+
+    if not COOKIES_FILE.exists():
+        print("[ig] WARNING: ig_cookies.json not found — run setup_ig_session.py first")
+        return _session
+
+    cookies_list = json.loads(COOKIES_FILE.read_text())
+    for c in cookies_list:
+        _session.cookies.set(c["name"], c["value"], domain=c.get("domain", ".instagram.com"))
+
+    csrf = _session.cookies.get("csrftoken", "")
+    if csrf:
+        _session.headers["X-CSRFToken"] = csrf
+
+    if not _session.cookies.get("sessionid"):
+        print("[ig] WARNING: no sessionid cookie — session likely expired. "
+              "Run setup_ig_session.py to log in again.")
+
+    print(f"[ig] loaded {len(cookies_list)} cookies from {COOKIES_FILE.name}")
+    return _session
+
+
+def _get_posts(username: str, max_posts: int = 12) -> list:
+    s = _get_session()
+    url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
+    try:
+        r = s.get(url, timeout=15)
+        if r.status_code == 429:
+            print(f"[ig] @{username}: rate limited — waiting 60s")
+            time.sleep(60)
+            r = s.get(url, timeout=15)
+            # Still throttled after a backoff: IG is rate-limiting this IP/session.
+            # Every remaining account will 429 too — abort instead of 35×60s.
+            if r.status_code == 429:
+                raise IGRateLimited(f"HTTP 429 (still throttled after 60s)")
+        # 401/403 = session rejected. All accounts share one session, so this is
+        # never per-account — fail fast instead of retrying 35 dead requests.
+        if r.status_code in (401, 403):
+            raise IGAuthError(f"HTTP {r.status_code}")
+        if r.status_code != 200:
+            print(f"[ig] @{username}: HTTP {r.status_code}")
+            return []
+        user = r.json().get("data", {}).get("user", {})
+        if not user:
+            return []
+        return user.get("edge_owner_to_timeline_media", {}).get("edges", [])[:max_posts]
+    except IGBlocked:
+        raise
+    except Exception as e:
+        print(f"[ig] @{username}: {e}")
+        return []
+
+
+def _looks_like_event(caption: str) -> bool:
     if not caption:
         return False
     cap_lower = caption.lower()
-    return any(kw in cap_lower for kw in EVENT_KEYWORDS)
+    if any(kw in cap_lower for kw in _EVENT_KEYWORDS):
+        return True
+    return bool(_TIME_PATTERN.search(caption))
 
 
-def scrape_following_posts(posts_per_account: int = 15, max_accounts: int = 0):
-    """
-    Yields raw post dicts from followed accounts that look like events.
-    max_accounts=0 means all followed accounts.
-    """
-    cl = get_client()
-    my_id = str(cl.user_id)
-    print(f"[ig] fetching following list for user_id={my_id}")
+def _mine_mentions(handle: str, edges: list):
+    known = set(h.lower() for h in VIENNA_ACCOUNTS) | set(get_discovered_accounts())
+    found = []
+    for edge in edges:
+        node = edge.get("node", {})
+        caps = node.get("edge_media_to_caption", {}).get("edges", [])
+        caption = caps[0]["node"]["text"] if caps else ""
+        for m in _MENTION_RE.findall(caption):
+            m = m.lower()
+            if m not in known and len(m) > 3:
+                found.append(m)
+                known.add(m)
+    for h in set(found):
+        add_discovered_account(h, source=handle)
+        print(f"[ig] discovered @{h} via @{handle}")
+    return found
 
-    following = cl.user_following(my_id, amount=max_accounts)
-    print(f"[ig] {len(following)} accounts followed")
 
-    for user_id, user in following.items():
-        username = getattr(user, "username", str(user_id))
-        try:
-            medias = cl.user_medias(str(user_id), amount=posts_per_account)
-            for m in medias:
-                caption = m.caption or ""
-                if not looks_like_event(caption):
-                    continue
+def scrape_vienna_accounts(max_posts_per_account: int = 12, min_hours_between_scrape: float = 6.0):
+    """Yields raw event dicts from curated Vienna accounts + auto-discovered accounts."""
+    extra = [a for a in get_discovered_accounts() if a not in VIENNA_ACCOUNTS]
+    all_accounts = list(VIENNA_ACCOUNTS) + extra
 
-                loc = m.location
-                yield {
-                    "source": "instagram",
-                    "source_id": f"ig_{m.pk}",
-                    "raw_text": caption,
-                    "description": caption,
-                    "image_url": str(m.thumbnail_url or ""),
-                    "url": f"https://www.instagram.com/p/{m.code}/",
-                    "title": None,
-                    "start_dt": None,
-                    "venue_name": loc.name if loc else None,
-                    "venue_address": None,
-                    "ig_taken_at": m.taken_at.isoformat() if m.taken_at else None,
-                    "ig_lat": float(loc.lat) if loc and loc.lat else None,
-                    "ig_lng": float(loc.lng) if loc and loc.lng else None,
-                }
-        except Exception as e:
-            print(f"[ig] skip @{username}: {e}")
+    for handle in all_accounts:
+        last_post_id, hours_ago = get_account_state(handle)
+        is_new_account = last_post_id is None
+
+        if hours_ago is not None and hours_ago < min_hours_between_scrape:
+            print(f"[ig] @{handle}: skipped (scraped {hours_ago:.1f}h ago)")
             continue
 
+        try:
+            edges = _get_posts(handle, max_posts_per_account)
+        except IGAuthError as e:
+            print(f"[ig] session rejected ({e}) — cookies expired. "
+                  "Run setup_ig_session.py to log in again, then re-scrape.")
+            return
+        except IGRateLimited as e:
+            print(f"[ig] {e} — Instagram is throttling. Aborting IG scrape; try again later.")
+            return
+        if not edges:
+            continue
 
-if __name__ == "__main__":
-    username = os.environ.get("IG_USERNAME")
-    password = os.environ.get("IG_PASSWORD")
+        if handle in CURATOR_ACCOUNTS:
+            _mine_mentions(handle, edges)
 
-    if not username or not password:
-        print("Set IG_USERNAME and IG_PASSWORD in .env")
-        exit(1)
+        newest_id = None
+        new_count = 0
 
-    print(f"[ig] logging in as {username}...")
-    result = login(username, password)
+        for edge in edges:
+            node = edge.get("node", {})
+            post_id = node.get("id", "")
 
-    if not result["success"]:
-        if result.get("challenge"):
-            print(result["msg"])
-            input("Press Enter after approving in the Instagram app...")
-            from scraper.instagram import login_retry
-            result = login_retry()
-        if not result["success"]:
-            print(f"Login failed: {result.get('error')}")
-            exit(1)
+            if last_post_id and post_id and post_id <= last_post_id:
+                break
 
-    print("[ig] logged in. scraping followed accounts (first 5 accounts, 5 posts each for test)...")
-    count = 0
-    for post in scrape_following_posts(posts_per_account=5, max_accounts=5):
-        print(f"\n--- @{post['url'].split('/p/')[0].split('/')[-1]} ---")
-        print(f"  url:     {post['url']}")
-        print(f"  taken:   {post['ig_taken_at']}")
-        print(f"  venue:   {post['venue_name']}")
-        print(f"  lat/lng: {post['ig_lat']}, {post['ig_lng']}")
-        print(f"  caption: {post['raw_text'][:120]}...")
-        count += 1
+            if newest_id is None:
+                newest_id = post_id
 
-    print(f"\n[ig] found {count} event-like posts")
+            caps = node.get("edge_media_to_caption", {}).get("edges", [])
+            caption = caps[0]["node"]["text"] if caps else ""
+
+            if not _looks_like_event(caption):
+                continue
+
+            shortcode = node.get("shortcode", "")
+            uid = hashlib.md5(shortcode.encode()).hexdigest()[:12]
+            img = node.get("display_url") or node.get("thumbnail_src") or ""
+
+            new_count += 1
+            yield {
+                "source": "instagram",
+                "source_id": f"ig_{uid}",
+                "raw_text": caption[:1000],
+                "title": None,
+                "start_dt": None,
+                "venue_name": None,
+                "venue_address": None,
+                "url": f"https://www.instagram.com/p/{shortcode}/",
+                "image_url": img,
+                "lat": None,
+                "lng": None,
+            }
+
+        if newest_id:
+            set_account_state(handle, newest_id)
+        print(f"[ig] @{handle}: {'new account' if is_new_account else f'{new_count} new posts'}")
+
+        time.sleep(random.uniform(2.0, 4.0))

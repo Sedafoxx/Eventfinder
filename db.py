@@ -29,6 +29,18 @@ CREATE TABLE IF NOT EXISTS geocache (
     lat REAL,
     lng REAL
 );
+
+CREATE TABLE IF NOT EXISTS scrape_state (
+    account TEXT PRIMARY KEY,
+    last_post_id TEXT,
+    last_scraped_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS discovered_accounts (
+    handle TEXT PRIMARY KEY,
+    source TEXT,
+    discovered_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -63,6 +75,11 @@ def upsert_event(event: dict):
             )
             ON CONFLICT(source_id) DO UPDATE SET
                 title = excluded.title,
+                start_dt = excluded.start_dt,
+                venue_name = excluded.venue_name,
+                venue_address = excluded.venue_address,
+                image_url = excluded.image_url,
+                url = excluded.url,
                 relevance_score = excluded.relevance_score,
                 lat = excluded.lat,
                 lng = excluded.lng,
@@ -85,6 +102,39 @@ def upsert_event(event: dict):
                 "raw_text": event.get("raw_text"),
             },
         )
+
+
+def get_account_state(account: str) -> tuple[str | None, float | None]:
+    """Returns (last_post_id, hours_since_last_scrape). Both None if never scraped."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT last_post_id, (julianday('now') - julianday(last_scraped_at)) * 24 FROM scrape_state WHERE account = ?",
+            (account,),
+        ).fetchone()
+        return (row[0], row[1]) if row else (None, None)
+
+
+def set_account_state(account: str, last_post_id: str):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO scrape_state (account, last_post_id, last_scraped_at) VALUES (?, ?, CURRENT_TIMESTAMP)"
+            " ON CONFLICT(account) DO UPDATE SET last_post_id = excluded.last_post_id, last_scraped_at = CURRENT_TIMESTAMP",
+            (account, last_post_id),
+        )
+
+
+def add_discovered_account(handle: str, source: str = "mention"):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO discovered_accounts (handle, source) VALUES (?, ?)",
+            (handle, source),
+        )
+
+
+def get_discovered_accounts() -> list:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT handle FROM discovered_accounts").fetchall()
+        return [r[0] for r in rows]
 
 
 def get_events(query: str = "", min_score: float = 0.3, limit: int = 100) -> list:
